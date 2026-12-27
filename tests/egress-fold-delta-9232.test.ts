@@ -393,7 +393,10 @@ test("#9232-6: buildFoldDeltaOps unit pins — consecutive-insert anchor chain, 
     // (c) #9570: empty foldSrc — every prev flow row was EXCLUDED from the
     // fold input, the kernel declared nothing → the delta emits NOTHING
     // (absence is not retirement; the old path retired the whole flow by
-    // declared absence).
+    // declared absence). Storage-seam shape: production never reaches an
+    // empty foldSrc — bookEgressCompressFold returns early on it
+    // (src/egress-fold-booking.ts, #9501 review nit) — this pins the
+    // buildFoldDeltaOps contract, not a production path.
     {
         const prev = prevWithRids([["r1", "one", 1], ["r2", "two", 2]]);
         const ops = buildFoldDeltaOps({

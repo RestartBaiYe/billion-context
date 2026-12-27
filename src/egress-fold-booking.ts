@@ -101,7 +101,11 @@ export function egressOpLogSource(session: Session): CoreMessage[] | null {
     // #9121: legacy ledgers may carry acp_turn_sep_* rows (booked before the
     // flow writer refused them). They are OUTBOUND-ONLY artifacts — drop them
     // at the source so every consumer (fold/fork/compress) replays a clean
-    // conversation and the fold's full diff force-retires the stale rows.
+    // conversation. #9570 note: since absence is no longer retirement, these
+    // stale rows are NOT force-retired by the fold's diff anymore — they stay
+    // in the ledger as dead rows (never presented to the kernel, never echoed
+    // by the client; the writer has refused new ones since #9121, so the
+    // residue is bounded by the legacy ledgers that predate the refusal).
     const conversation = view.filter((r) => r.type !== "system" && (byRaw[`r${r.rid}`] !== undefined || byRaw[r.msgid] !== undefined) && !isResponsesTurnSeparatorId(r.msgid));
     if (conversation.length === 0) return null;
     const rebuilt = rebuildCoreFromLog(conversation);

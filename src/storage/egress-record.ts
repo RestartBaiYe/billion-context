@@ -974,6 +974,42 @@ export function isTagOnlyU(op: EgressOp, prev: readonly EgressViewRow[]): boolea
     return egressRecordBytesContentEq(prevRow.bytes, op.bytes);
 }
 
+// #9570: a U whose bytes differ from the ledger row ONLY by the `ts` field is
+// not content drift either. Mechanism: capture rows booked record-at-
+// generation carry no `ts` in their ledger bytes (#7577 D3 — the ledger's
+// nowMs clock and the kernel's tsStamps never meet, #9332); when such a row
+// survives a fold and a later turn presents it to the kernel, the stamp node
+// (kernel/src/compress.ts createStampTimestampsNode) mints a first-observed
+// `ts` onto it, so the NEXT fold's re-render differs from the ledger bytes by
+// `ts` alone. The ts is a server-managed render decoration — the render path
+// re-attaches it from tsStamps, the ledger never needs to store it (the same
+// volatile-sidecar classification as EGRESS_SIDEKEY_DROP). Dropping the U is
+// the symmetric fix to #8856's tag-only drop: the exempt bytes are the ones
+// the server itself added, and writing them would re-open the permanent-500
+// loop #9570 is closing. Content drift is NOT exempted; unparseable /
+// non-object bytes are NOT exempted (mirrors isTagOnlyU — a corrupt resend
+// still faults loudly).
+export function isTsOnlyU(op: EgressOp, prev: readonly EgressViewRow[]): boolean {
+    if (op.type !== "U") return false;
+    const prevRow = prev.find((r) => r.rid === op.rid);
+    if (prevRow === undefined) return false;
+    let prevObj: unknown;
+    let opObj: unknown;
+    try {
+        prevObj = JSON.parse(prevRow.bytes);
+        opObj = JSON.parse(op.bytes);
+    } catch {
+        return false;
+    }
+    if (typeof prevObj !== "object" || prevObj === null || Array.isArray(prevObj)) return false;
+    if (typeof opObj !== "object" || opObj === null || Array.isArray(opObj)) return false;
+    const prevSidecar = prevObj as Record<string, unknown>;
+    const opSidecar = opObj as Record<string, unknown>;
+    delete prevSidecar["ts"];
+    delete opSidecar["ts"];
+    return isDeepStrictEqual(prevSidecar, opSidecar);
+}
+
 // #8856 (owner ruling 2026-12-18): the acp citation tag is minted into the
 // RECORDED bytes at record time, from the SAME diff that issued the row's rid
 // — tag rid and row rid are one number by construction. This retires the
@@ -1501,7 +1537,7 @@ function recordEgressTurnCore(args: Parameters<typeof recordEgressTurn>[0]): Egr
     if (
         args.chainDeclared === true
         && args.reanchor !== true
-        && ops.some((op) => op.type === "D" || (op.type === "U" && op.rid !== 0 && !isServerIdMigrationU(op, prev) && !isIdRemintU(op, prev) && !isTagOnlyU(op, prev) && !isKernelTruncationU(op, args.truncatedRids) && !isReasoningBlankU(op, args.reasoningBlankRids)))
+        && ops.some((op) => op.type === "D" || (op.type === "U" && op.rid !== 0 && !isServerIdMigrationU(op, prev) && !isIdRemintU(op, prev) && !isTagOnlyU(op, prev) && !isTsOnlyU(op, prev) && !isKernelTruncationU(op, args.truncatedRids) && !isReasoningBlankU(op, args.reasoningBlankRids)))
     ) {
         throw new EgressChainAnchorError(
             `previous_response_id chain declaration unverifiable (no response-id registry exists server-side) and recording this turn would rewrite or retire existing ledger rows (session ${sessionId}) — the ledger is NOT re-based on a chain tail; nothing was recorded, recovery is to resend the full input without previous_response_id`,
@@ -1522,7 +1558,10 @@ function recordEgressTurnCore(args: Parameters<typeof recordEgressTurn>[0]): Egr
     // dropped: it reaches the armed gate (throw) or record-only (written), per
     // ruling ①. A pure h_→r<rid> id migration is also not content-equal, so it
     // survives to the armed gate, where isIdRemintU exempts it (#9013).
-    ops.splice(0, ops.length, ...ops.filter((op) => !isTagOnlyU(op, prev)));
+    // #9570 echo shape (fold side): a U whose bytes differ from the ledger
+    // row ONLY by the kernel's `ts` stamp is the same class of server-side
+    // decoration — dropped here, symmetric to the tag-only case.
+    ops.splice(0, ops.length, ...ops.filter((op) => !isTagOnlyU(op, prev) && !isTsOnlyU(op, prev)));
     // #8856 (owner ruling 2026-12-18): mint the citation tag into the batch's
     // recorded bytes and assert the owner's two invariants BEFORE any write —
     // the tag's rid IS this diff's rid (the issue's stamped-vs-recorded
@@ -1644,6 +1683,18 @@ export function buildFoldDeltaOps(args: {
     // re-send the compress call forever. Only an explicit deletedIds
     // declaration retires.
     const foldSrcIds = new Set(args.foldSrc.map((m) => m.id));
+    // #9570: the kernel's computeFoldDelta derives deletedIds as
+    // inputIdSet − outputIdSet, so structurally every deleted id IS a foldSrc
+    // id. Assert it: a delta computed against a DIFFERENT view than the one
+    // handed in would silently retire nothing (the declarations miss) — fail
+    // loudly instead (no fallback, no quiet no-op).
+    for (const deletedId of args.deletedIds) {
+        if (!foldSrcIds.has(deletedId)) {
+            throw new EgressIdentityFaultError(
+                `fold delta deletedIds carries "${deletedId}" which is absent from the fold source (session ${args.sessionId}) — the delta was computed against a different view; nothing was retired`,
+            );
+        }
+    }
 
     // rid frontier — max(highWater, max prev rid). diffEgressView RENUMBERS
     // a prev row missing a rid (mutating the view); the delta mapper CANNOT —
@@ -1821,11 +1872,11 @@ export function recordEgressFoldDelta(args: {
         updated: args.updated,
         ridHighWater,
     });
-    // The gated chain (recordEgressTurn's armed shape): tag-only-U filter →
+    // The gated chain (recordEgressTurn's armed shape): tag-only/ts-only U filter (#9570) →
     // citation stamp+invariant → armed per-op U-gate. The view-level
     // full-duplicate assertion is deliberately absent — there is no view
     // product to inspect (see the doc above).
-    ops.splice(0, ops.length, ...ops.filter((op) => !isTagOnlyU(op, prev)));
+    ops.splice(0, ops.length, ...ops.filter((op) => !isTagOnlyU(op, prev) && !isTsOnlyU(op, prev)));
     stampEgressOpCitations(args.sessionId, ops);
     assertEgressCitationInvariant(args.sessionId, ops);
     assertEgressOpsInvariants(args.sessionId, prev, [], ops, false, args.blockLedger, args.truncatedRids, args.reasoningBlankRids);
