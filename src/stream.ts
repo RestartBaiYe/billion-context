@@ -48,9 +48,12 @@ export type RewriteCtx = {
 // path uses (loop/core.ts executeProxyTool). compress mutates context
 // (handled by applyRanges); the other three are read-only queries whose result
 // becomes a text block replacing the intercepted tool_use.
-export function executeAnthropicProxyTool(toolName: string, args: Record<string, unknown>, ctx: RewriteCtx): ProxyToolResult {
+export function executeAnthropicProxyTool(toolName: string, args: Record<string, unknown>, ctx: RewriteCtx, callId?: string): ProxyToolResult {
     if (toolName === COMPRESS_TOOL_NAME) {
-        return applyRanges(parseCompressInput(args), ctx);
+        // #9570: plumb the wire call id through to parseCompressInput so the
+        // booked compress receipt carries the identity the client's echo binds
+        // back on (bookEgressCompressFold).
+        return applyRanges(parseCompressInput(args, callId), ctx);
     }
     if (toolName === "decompress") {
         return resolveDecompress(args, ctx);
@@ -2109,6 +2112,10 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
                     config: ctx.config,
                     core: ctx.core,
                     receiptText: msg,
+                    // #9570: the wire call id of THIS compress call — every
+                    // range carries the same compressCallId (parseCompressInput
+                    // stamps it); blocksCreated > 0 guarantees a non-empty batch.
+                    toolCallId: ranges[0]?.compressCallId,
                 });
             } catch (bookErr) {
                 markEgressRecordingFault(bookErr);
@@ -2150,7 +2157,7 @@ export async function runJsonRewriteAsync(steps: Generator<JsonToolCall, unknown
 }
 
 export function rewriteJsonResponse(body: unknown, ctx: RewriteCtx): unknown {
-    return runJsonRewrite(rewriteJsonSteps(body, ctx), (call) => executeAnthropicProxyTool(call.name, call.args as Record<string, unknown>, ctx).text);
+    return runJsonRewrite(rewriteJsonSteps(body, ctx), (call) => executeAnthropicProxyTool(call.name, call.args as Record<string, unknown>, ctx, call.id).text);
 }
 
 export async function rewriteJsonResponseAsync(body: unknown, ctx: RewriteCtx, signal?: AbortSignal): Promise<unknown> {
