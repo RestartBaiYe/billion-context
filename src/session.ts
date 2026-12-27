@@ -804,7 +804,10 @@ export function effectiveConfig(session: Session | undefined, fallback: Config):
         const live = liveFileOverlayConfig(fallback);
         const lane = typeof session?.metadata["pluginAgent"] === "string" ? session.metadata["pluginAgent"] : undefined;
         const classifier = lane ? durableMessageToolPaths[lane] : undefined;
-        return classifier && !live.messagePathOf ? withDurableProtection(live, classifier) : live;
+        // #9526: attach unconditionally — the old `!live.messagePathOf` guard
+        // breaks when effectiveConfig is applied over an already-effective
+        // config (same rationale as the main branch below).
+        return classifier ? withDurableProtection(live, classifier) : live;
     }
     const base = stored && typeof stored === "object" ? { ...fallback, ...(stored as Partial<Config>) } : fallback;
     // #2446 follow-up (CI regression): the per-lane durable classifier is a
@@ -817,7 +820,19 @@ export function effectiveConfig(session: Session | undefined, fallback: Config):
     const restored = restoreProtectedUserPatterns(base);
     const lane = typeof session?.metadata["pluginAgent"] === "string" ? session.metadata["pluginAgent"] : undefined;
     const classifier = lane ? durableMessageToolPaths[lane] : undefined;
-    return classifier && !restored.messagePathOf ? withDurableProtection(restored, classifier) : restored;
+    // #9526: attach unconditionally. The old `!restored.messagePathOf` guard
+    // assumed "classifier function present == durable policy present", which
+    // broke the moment effectiveConfig was applied over an ALREADY-effective
+    // config (the fold-booking path passes ctx.config): the clone-safe stamp
+    // carries protectedLatestTools:[] (stamped pre-protection, handle.ts
+    // #2446) and clobbers the live policy through the merge, while
+    // messagePathOf survives via the fallback spread — the guard saw it and
+    // skipped re-attach, silently dropping durable/* from the fold-time
+    // kernel pass (guards lost their BLOCKED stamp, #2620 inheritance broke).
+    // withDurableProtection is idempotent (a config that already classifies
+    // durable only re-attaches the classifier), so unconditional attach is
+    // safe for every caller.
+    return classifier ? withDurableProtection(restored, classifier) : restored;
 }
 
 /** Rebuild the host isMessageProtected predicate from the clone-safe
