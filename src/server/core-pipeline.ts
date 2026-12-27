@@ -154,13 +154,24 @@ export function recordEgressLaneTurn(args: {
 }): EgressViewRow[] | null {
     const { st, sessionId, session, log, egressAuth, egressArmed, egressSwapApplied, incrementalResend, reanchor, reconcileAnchorRid, conversation, systemText, systemInput, chainDeclared, deferTo } = args;
     if (egressAuth !== null && egressAuth.recordCore === null) return null;
+    // #9556: the summary carrier (acp_summary_*) is a fold artifact booked ONCE by
+    // recordEgressFoldDelta (bookEgressCompressFold). resolveEgressAuthority
+    // re-emits it into the kernel view so sync-blocks' stillPresent signal keeps the
+    // block alive across turns, and the kernel carries it through to its output — but
+    // the per-turn record leg must NOT re-record it: the carrier's rid (its ledgerSeq,
+    // stamped by #9004 from block.carrierRid) is already in the ledger, so re-recording
+    // trips #9590's assertNoFullDuplicateWrites and bricks the session. Carve it out of
+    // the recording conversation here; the wire render (toWire) is a separate path and
+    // still sees the carrier, and the per-turn delta never emits D so the booked row is
+    // left untouched.
+    const recordConversation = conversation.filter((m) => !m.id?.startsWith("acp_summary"));
     const recorded = recordEgressTurnSafely(st, sessionId, {
         prev: egressAuth !== null && egressAuth.base.length > 0 ? egressAuth.base : undefined,
         baseSeq: egressAuth?.baseSeq ?? 0,
         incrementalResend,
         reanchor,
         reconcileAnchorRid,
-        conversation,
+        conversation: recordConversation,
         systemText,
         systemInput,
         log,
