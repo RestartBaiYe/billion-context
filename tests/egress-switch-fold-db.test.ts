@@ -28,6 +28,17 @@
  *     [1,4] and [6,20] — the two folds, nothing else (2026-11-29: the system
  *     row is sentinel rid 0, so c0..c3 = rids 1..4 and d0..d14 = rids 5..19)
  */
+// #9570: this suite MUST run with the message-timestamp display gate ON — the
+// production default (src/config.ts resolveMessageTimestamps). The ts-only
+// fold-U regression class (an un-echoed capture row surviving a fold, then
+// re-presented to the kernel with a minted ts on the next fold) is invisible
+// with the gate OFF: the CI preload (tests/preload-test-env.mjs, #4313
+// discipline) pins it OFF for byte-stable baselines, and suites exercising
+// the ON path opt in explicitly (same pattern as
+// tests/golden-storage-render.test.ts / tests/storage-engine-proofs.test.ts).
+// Without this pin, the fold-2 500 loop only goes red on ambient local runs.
+process.env.BILI_MESSAGE_TIMESTAMPS = "1";
+
 import assert from "node:assert/strict";
 import http from "node:http";
 import { once } from "node:events";
